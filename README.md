@@ -4,6 +4,7 @@ A precise, RFC-5905-compliant NTP Stratum-1 server based on ESP32 with u-blox M9
 
 **Credits**: Thanks to [Stuart's Projects](https://stuartsprojects.github.io/2024/09/21/How-not-to-read-a-GPS.html) for GPS insights.
 And to [DennisSc](https://github.com/DennisSc/PPS-ntp-server) for architectural inspiration.
+Holdover, PPS edge qualification, rate learning and the stationary model follow ideas from [roblatour/ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer).
 
 **Windows NTP Issues**: See [Microsoft's guide](https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/time-synchronization-not-succeed-non-ntp).
 
@@ -28,6 +29,7 @@ And to [DennisSc](https://github.com/DennisSc/PPS-ntp-server) for architectural 
 ```
 Core 1  ──▶  gpsTask      (Priority: MAX)
                 │
+                ├─ configureReceiver()  ← CFG-VALSET (stationary model, message rates), ACK-checked
                 ├─ TinyGPSPlus    ← NMEA ($GPRMC, $GPGGA …)
                 ├─ feedUbx()      ← UBX binary parser (state machine)
                 │     ├─ NAV-TIMEGPS  (0x01/0x20) → leapS, leapSValid
@@ -35,18 +37,42 @@ Core 1  ──▶  gpsTask      (Priority: MAX)
                 │     ├─ NAV-STATUS  (0x01/0x03) → gpsFix, gpsFixOk
                 │     ├─ NAV-TIMELS  (0x01/0x26) → leap second advance notice
                 │     └─ MON-RF      (0x0A/0x38) → jammingState, antStatus
-                ├─ syncWithGps()   → timingState
+                ├─ ppsProcess()    → edge qualification, oscillator rate learning
+                ├─ syncWithGps()   → timingState (PPS anchor / holdover / NMEA)
                 └─ updateLeapState() → leapState (LI field)
 
-Core 0  ──▶  ntpTask      (Priority: MAX-1)
-                └─ sendNtpResponse()  ← UDP 123
+Core 0  ──▶  ntpTask      (Priority: MAX-1)  — sole owner of the W5500 after setup
+                ├─ sendNtpResponse()  ← UDP 123 (T2 from W5500 INTn stamp)
+                ├─ httpPoll()         ← TCP 80: /api/status (JSON), /metrics (Prometheus)
+                └─ NTP fallback (pool.ntp.org) when GPS is unavailable
 
 Core 0  ──▶  displayTask  (Priority: 1)
                 └─ OLED display (2 Hz)
 
 ISR     ──▶  handlePpsInterrupt()   (IRAM_ATTR, portMUX only)
-                └─ lastPpsMicros ← esp_timer_get_time()
+                └─ ppsRing[4] ← esp_timer_get_time()
+ISR     ──▶  handleEthInterrupt()   (W5500 INTn, RECV on the NTP socket)
 ```
+
+### Source Files
+
+The sketch is split into header-only modules that `ntp_server_esp32.ino` includes in dependency order (one translation unit, no Arduino prototype magic). Open the folder in the Arduino IDE as usual; the `.h` files show up as tabs.
+
+| File | Content |
+|------|---------|
+| `ntp_server_esp32.ino` | Includes, `setup()`, task creation |
+| `config.h` | Pins, network, tuning constants (PPS, holdover, HTTP) |
+| `types.h` | Shared structs and enums |
+| `globals.h` | Shared state, hardware objects, statistics counters |
+| `pps.h` | PPS ISR, edge qualification, oscillator rate learning |
+| `timebase.h` | Interpolation, GPS/PPS anchoring, holdover |
+| `ubx.h` | UBX parser, decoders, receiver configuration |
+| `leap.h` | Leap indicator state |
+| `status.h` | One consistent server status for NTP, display and HTTP |
+| `gps_task.h` | `gpsTask` |
+| `http_status.h` | `/api/status` and `/metrics` |
+| `ntp_server.h` | `ntpTask`, NTP replies, W5500 INTn |
+| `display.h` | `displayTask`, OLED |
 
 ### Mutex Ordering
 
@@ -60,21 +86,36 @@ Deadlock prevention through consistent lock ordering:
 ### Synchronization Logic
 
 **Atomic Timing Architecture:**
-1. **PPS ISR** (zero-mutex): Captures `esp_timer_get_time()` on rising edge (3-pulse debouncing)
-2. **gpsTask** (atomic struct): Combines NMEA epoch + PPS timestamp with quality level
-3. **getPreciseTime()** (atomic read): Returns consistent {sec, micros} pair
-4. **NTP Responses**: Built from atomic timestamps (RFC 5905 compliant)
+1. **PPS ISR** (zero-mutex): Stores the raw `esp_timer_get_time()` stamp of each rising edge in a 4-entry ring
+2. **ppsProcess()** (gpsTask): Qualifies edges against the whole-second grid, learns the oscillator rate
+3. **syncWithGps()** (gpsTask): Pairs the NMEA epoch with the accepted PPS edge, or keeps the anchor in holdover
+4. **timeAt()**: anchor second + rate-corrected elapsed time → consistent {sec, micros} pair
+5. **NTP Responses**: Built from one `computeServerStatus()` snapshot (RFC 5905 compliant)
 
 **Time Source Priority (Quality Levels):**
 | Quality | Source | NTP Stratum | Offset |
 |---------|--------|-------------|--------|
 | 3 | GPS+PPS | 1 | ±1-2 ms |
+| 3 + holdover | Last PPS anchor + learned rate, up to `HOLDOVER_MAX_S` (180 s) | 1 | grows ≈ rate error × time |
 | 2 | GPS only | 1 | ±50-100 ms |
 | 1 | NTP Fallback (pool.ntp.org) | 2 | ±1-1000 ms |
 | 0 | None | 16 | Unsynchronized |
 
 **PPS Epoch-Pairing Gate:**
-Without protection, a new PPS pulse can pair with the *previous* NMEA second, causing ±1-second spikes. Solution: `lastSyncGpsEpoch` gate—`timingState` is only updated when `gpsEpoch != lastSyncGpsEpoch`, ensuring NMEA epoch has advanced.
+Without protection, a new PPS pulse can pair with the *previous* NMEA second, causing ±1-second spikes. Two checks prevent this:
+- `lastSyncGpsEpoch`: `timingState` is only re-anchored when the NMEA epoch has advanced.
+- Order check: the NMEA epoch must have been seen *after* the PPS edge and within 1 s. This also covers the moment of (re-)lock, when the newest edge can belong to a second whose NMEA sentence has not arrived yet.
+
+**PPS Edge Qualification** (`pps.h`):
+- An edge is accepted when it lies within `PPS_TOLERANCE_US` (300 µs) of the whole-second grid of the last accepted edge, 1–3 s later.
+- Off-grid edges are rejected as spikes. `PPS_MAX_REJECTS` (3) in a row count as a receiver phase jump and restart acquisition. Gaps over 3 s restart it too.
+- PPS counts as locked after `PPS_LOCK_CONFIRM_COUNT` (3) consecutive accepted edges, and as lost after `PPS_STALE_US` (2.1 s) without one.
+
+**Oscillator Rate Learning:**
+Every accepted 1 s interval measures the esp_timer crystal against GPS: `interval − 1 000 000 µs` = rate error in ppm. An EWMA (weight 1/32) smooths ISR jitter; after 32 samples the rate is applied to every interpolation. Uncorrected, an ESP32 crystal at 10–40 ppm puts the time up to 40 µs off at the end of each second.
+
+**Holdover:**
+If PPS (or NMEA) is lost while PPS-locked and the rate is learned, the server keeps its last PPS anchor and runs on the learned rate for `HOLDOVER_MAX_S` (180 s). It stays stratum 1; root dispersion grows by `HOLDOVER_DISP_PPM` (50 ppm, ≈ 9 ms after 180 s) so clients weight it down. After that it drops to NMEA-only (quality 2) or, without GPS, to the NTP fallback. Before this change, PPS loss re-anchored to the NMEA arrival time every 100 ms (≈100 ms+ off), and GPS loss kept stratum 1 indefinitely.
 
 ## ⚡ Features
 
@@ -90,23 +131,35 @@ Without protection, a new PPS pulse can pair with the *previous* NMEA second, ca
 - **Leap Second Advance Notice** (NAV-TIMELS): future event dates and times
 - **LI=0/1/2/3 Dynamic Fields**: RFC-5905 compliant (0=sync, 1=+1s pending, 2=-1s pending, 3=unsync)
 - **Jamming detection and response**: LI=3 on critical jamming, Stratum=16
-- **Real-time OLED display** (time, satellites, HDOP, source status)
+- **Real-time OLED display** (time, satellites, HDOP, source status, holdover age)
 - **Ethernet connectivity** (static IP configured)
 - **Graceful degradation** when GPS unavailable (fallback to pool.ntp.org)
-- **CFG-MSG silent failure detection** with automatic ESP32 restart on UBX silence >30s
+- **PPS edge qualification**: spike rejection, phase-jump detection, order-checked epoch pairing
+- **Oscillator rate learning**: esp_timer crystal error measured against PPS and corrected
+- **Holdover** for 180 s after PPS loss, with growing root dispersion
+- **Stationary dynamic model** (CFG-NAVSPG-DYNMODEL=2) for the fixed antenna
+- **ACK-checked receiver configuration** via CFG-VALSET, legacy CFG-MSG as fallback, UBX-silence watchdog as last resort
+- **HTTP status endpoint**: `/api/status` (JSON) and `/metrics` (Prometheus), with counters for requests, PPS edges and time per sync state
 - **Serial debug output** (115200 baud)
 
 ### ❌ Known Limitations
 - **tAcc floor at 15 µs**: NTP short format (16.16 bits) has 15.26 µs resolution; tAcc ≈ 60 ns rounds to 0x0001.
 - **38400 Baud limitation**: NMEA updates at ≥1 Hz; higher rates provide no benefit with PPS-driven timing.
-- **No CFG-MSG ACK received**: Firmware sends config without UBX-ACK response. Watchdog monitors for silent failures; ESP32 auto-restarts if no UBX messages arrive within 30s.
+- **No hardware timestamps**: the W5500 has no timestamp unit (see [Hardware Timestamps](#hardware-timestamps)).
+- **HTTP shares ntpTask**: a status request costs a few ms of W5500 time; scrape every 5–15 s.
 - **LI=1/2 data availability**: Depends on satellite transmission of future leap second. Data arrives gradually after GPS fix (minutes); until then `lsChange=0`.
 
 ---
 
 ## UBX Protocol
 
-All five UBX messages are enabled at 1 Hz on UART1, 5 seconds after task startup. The startup delay is necessary because the M9N silently discards CFG-MSG commands before UART is fully initialized.
+The receiver is configured 5 seconds after task startup, because the M9N silently discards configuration sent before its UART is fully initialized. Every command waits for UBX-ACK-ACK/NAK (1 s timeout, 3 attempts), in the RAM layer only, so it is re-applied on every boot:
+
+1. `CFG-VALSET CFG-NAVSPG-DYNMODEL = 2` (stationary)
+2. `CFG-VALSET CFG-MSGOUT-UBX_{NAV_TIMEGPS, NAV_CLOCK, NAV_STATUS, NAV_TIMELS, MON_RF}_UART1 = 1`
+3. If step 2 is NAKed or times out: legacy `CFG-MSG` per message, each ACK-checked
+
+The result is shown in `/api/status` as `gnss.stationary_model` and `gnss.ubx_config` (`valset`, `cfg-msg` or `failed`). If no UBX message arrives within 30 s after configuration, the ESP32 restarts.
 
 ### Message Types
 
@@ -275,7 +328,7 @@ Connect components according to the table above. Ensure GPS has **clear sky view
 - Monitor serial output @ 115200 baud for initialization logs
 
 ### 3. Network Configuration
-Modify network settings in `ntp_server_esp32.ino` (lines 100-104):
+Modify network settings in `config.h`:
 ```cpp
 IPAddress ETH_IP     (10, 0, 0, 13);     // Change to your network
 IPAddress ETH_GATEWAY(10, 0, 0,  1);
@@ -312,7 +365,36 @@ w32tm /config /update
 NTP=10.0.0.13
 ```
 
-### 5. Monitor Serial Output
+### 5. Status Endpoint and Monitoring
+
+```bash
+curl http://<esp32-ip>/api/status     # JSON
+curl http://<esp32-ip>/metrics        # Prometheus text format
+```
+
+`/api/status` excerpt:
+```json
+{"uptime_s":3600,"state":"pps","stratum":1,"leap_indicator":0,"root_dispersion_us":1220,
+ "holdover":{"active":false,"anchor_age_ms":412,"max_s":180,"entries_total":0},
+ "pps":{"locked":true,"last_residual_us":12,"rate_ppb":12480,"rate_valid":true,...},
+ "gnss":{"fix":3,"satellites":12,"tacc_ns":60,"stationary_model":true,"ubx_config":"valset",...},
+ "ntp":{"served_total":5120,"t2_int_total":5110,"t2_late_last_us":180,...},
+ "seconds_in_state":{"none":12,"ntp":0,"gps":20,"pps":3568,"holdover":0,"jammed":0}}
+```
+
+Prometheus scrapes `/metrics` directly, next to chrony_exporter on the host that measures the ESP32 from the outside:
+```yaml
+scrape_configs:
+  - job_name: esp32-ntp
+    scrape_interval: 10s
+    static_configs:
+      - targets: ['172.16.3.35:80']
+```
+Useful queries: `esp32ntp_oscillator_rate_error_ppm`, `esp32ntp_gnss_time_accuracy_seconds`, `rate(esp32ntp_ntp_t2_late_seconds_sum[5m]) / rate(esp32ntp_ntp_t2_int_total[5m])` (mean INTn latency), and `rate(esp32ntp_state_seconds_total{state="pps"}[30d])` (share of time PPS-locked).
+
+The endpoint has no authentication and exposes no position data. Keep port 80 inside the LAN.
+
+### 6. Monitor Serial Output
 
 ```
 [gpsTask] Started
@@ -351,16 +433,13 @@ GPS+PPS
 - Time-only-Fix (5) may appear before 3D-Fix and is sufficient for NTP timing
 
 ### PPS Signal Handling
-- **PPS Stale Timeout:** If no pulse detected for > 2.1 seconds, PPS marked stale; system falls back to NMEA only
-- **3-Pulse Debouncing:** PPS must remain stable for 3 consecutive pulses (3 seconds) before quality=3 is assigned
-- **Check GPIO32:** If PPS shows unreliable, verify GPIO32 wiring and GPS module PPS output (typically 1 µs pulse width)
+- **PPS Stale Timeout:** If no accepted pulse for > 2.1 seconds, PPS counts as lost; the server enters holdover (if the rate is learned), later NMEA only
+- **Lock:** PPS must deliver 3 consecutive on-grid pulses before quality=3 is assigned; off-grid pulses are counted in `pps_rejected_total`
+- **Check GPIO32:** If `pps_rejected_total` keeps rising, verify GPIO32 wiring and GPS module PPS output (typically 1 µs pulse width)
 
-### CFG-MSG Watchdog & Error Recovery
-- **Silent Failure Detection:** M9N firmware sends UBX configuration without ACK responses. Watchdog monitors for absence of UBX messages.
-- **Timeout:** If no UBX messages (NAV-TIMEGPS, NAV-CLOCK, NAV-STATUS, or NAV-TIMELS) arrive within 30 seconds of startup, CFG-MSG likely failed silently.
-- **Automatic Recovery:** ESP32 automatically restarts via `esp_restart()` to force M9N reinitialization.
-- **Debug Output:** Watch serial console for `[GPS] FATAL: No UBX messages in 30s` message indicating recovery trigger.
-- **Prevention:** Ensure 5-second startup delay (built-in) before CFG-MSG commands to allow M9N UART full initialization.
+### UBX Watchdog & Error Recovery
+- **ACK check first:** every configuration command waits for ACK/NAK; the serial log shows `[GPS] DYNMODEL=stationary: ACK` and `[GPS] VALSET MSGOUT x5: ACK`.
+- **Last resort:** if no UBX message arrives within 30 seconds after configuration, the ESP32 restarts via `esp_restart()` (`[GPS] FATAL: No UBX messages in 30s`).
 
 ### Leap Second Compliance
 - **leapSValid from satellite subframe:** Subframe 4 Page 18 contains UTC offset (currLs); decoding may take several minutes on first fix
@@ -386,6 +465,13 @@ GPS+PPS
 - Static IP required; update network settings for your environment
 - W5500 SPI bus runs at 8 MHz for reliable communication
 - DHCP is not used; manually assign IP address
+
+### Hardware Timestamps
+True hardware timestamping needs a MAC or PHY with an IEEE 1588 clock that latches the time of a frame's start-of-frame delimiter. The W5500 has none: it offers no timestamp register at all, so no rewrite of the Ethernet library can add one. The closest approximation is what this firmware does: the W5500 pulls INTn low when a datagram lands in the NTP socket, and a GPIO interrupt stamps that moment for T2. The remaining error is the W5500's internal processing time plus the GPIO interrupt latency (a few µs, roughly constant), instead of the 1 ms polling and SPI delay.
+
+T3 (transmit) is still taken in software before the SPI transfer. The W5500 SEND_OK interrupt could stamp the real departure time, but a reply cannot contain its own departure time, so it is only usable with NTP interleaved mode (chrony `xleave`, RFC 9769), which sends T3 in the next reply.
+
+For real hardware timestamps, other hardware is needed, for example an ESP32-P4 with its internal EMAC (IEEE 1588), as used by [roblatour/ESP32TimeServer](https://github.com/roblatour/ESP32TimeServer).
 
 ### Time Precision Expectations
 - **With GPS+PPS:** ±1–10 µs typical (stratum=1)
@@ -427,26 +513,40 @@ Set `#define DEBUG_MODE true` in code for detailed logging:
 
 ## 📊 Performance Metrics
 
-**Test Environment:** 342 samples over 30 minutes against 4 public reference servers.
+**Latest run (V4: holdover, rate learning, stationary mode, status endpoint):** 350 samples over 30 minutes
+(2026-11-29) from a Windows PC against 4 public reference servers.
 
 ```
 Server                    | min [ms]  | avg [ms]  | max [ms]
 --------------------------|-----------|-----------|----------
-10.0.0.13 (ESP32 NTP)     | 1048.54   | 1053.42   | 1061.76
-time.cloudflare.com       | 1048.35   | 1052.73   | 1056.74
-time.google.com           | 1048.05   | 1052.05   | 1056.71
-0.de.pool.ntp.org         | 1046.12   | 1052.84   | 1063.47
-1.de.pool.ntp.org         | 1046.31   | 1051.87   | 1056.18
+172.16.3.35 (ESP32 NTP)   | -334.21   | -329.99   | -325.76
+time.cloudflare.com       | -334.56   | -329.99   | -325.53
+time.google.com           | -338.93   | -331.17   | -325.77
+0.de.pool.ntp.org         | -338.24   | -331.26   | -326.09
+1.de.pool.ntp.org         | -354.57   | -330.93   | -325.99
+```
+
+The common ≈ −330 ms offset (drifting ≈ 50 ms over the run, ≈ 28 ppm) is the **measuring PC's
+clock**, not the servers. Comparing the ESP32 against each reference at the same timestamp removes it:
+
+```
+ESP32 − reference         | median [ms] | σ [ms]
+--------------------------|-------------|--------
+time.cloudflare.com       |   -0.26     |   1.3
+time.google.com           |   +0.63     |   1.6
+1.de.pool.ntp.org         |   +1.11     |   2.8
+0.de.pool.ntp.org         |   +0.80     |  18.9  (outliers)
 ```
 
 **Key Results:**
-- **Offset Stability:** ±1553 ms ±2 ms (Stratum-1 precision within ±2 ms σ)
-- **Offset Variance:** < 2 ms standard deviation
-- **Spike Frequency:** 0 spikes > 200 ms in 342 samples
-- **Average Deviation:** Within 1.5 ms of Cloudflare/Google/Pool servers
-- **Jitter:** Professional grade (±1-2 ms), comparable to public NTP pools
+- **Agreement:** within 1 ms of Cloudflare/Google (the limit of what internet references can resolve)
+- **Sample-to-sample jitter:** ESP32 ≈ 24 µs vs. Cloudflare ≈ 1.9 ms (ESP32 figure is mostly the Windows client)
+- **Round-trip delay:** 0.43 ms median, 0.89 ms max (LAN)
+- **Receiver state during the run:** PPS locked, 0 rejected edges, 1 lock, rate −25.8 ppm (±0.02 ppm),
+  tAcc 13–16 ns, VALSET + stationary model acknowledged, all T2 stamps from W5500 INTn
 
-**Conclusion:** ESP32 Stratum-1 server **matches or exceeds** public reference servers in stability and precision.
+For µs-level verification measure from a host disciplined by chrony (ESP32 as `noselect` source)
+instead of a Windows PC.
 
 **Performance Plots:**
 
@@ -458,6 +558,9 @@ time.google.com           | 1048.05   | 1052.05   | 1056.71
 
 **V3 (release version listet as V1, its first release):**
 ![image](ntp_offset_and_jitter_test_script/documents/ntp_offset_leapsec.png)
+
+**V4 (holdover, rate learning, status endpoint):**
+![image](ntp_offset_and_jitter_test_script/documents/ntp_offset_V4_holdover.png)
 ---
 
 ## Dependencies
