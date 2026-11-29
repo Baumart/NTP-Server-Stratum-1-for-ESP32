@@ -1,261 +1,389 @@
 #!/usr/bin/env python3
 """
-NTP Server Real-Time Stripchart Monitor
-Real-time offset monitoring with live screen updates and final comparative plot
+NTP server comparison monitor.
+
+Queries the device under test (DUT, the ESP32) and several reference servers in rounds and
+logs every reply to CSV. The client's own clock error cancels out in two ways:
+
+  * DUT - reference: both measured in the same round against the same client clock
+  * DUT residual:    DUT offset minus a linear fit over the whole run (removes the client
+                     clock's offset and drift; what is left is jitter seen by the client)
+
+Usage:
+  python ntp_tester.py                          # 30 min run with the defaults below
+  python ntp_tester.py --duration 600 --interval 2
+  python ntp_tester.py --analyze documents/ntp_monitor_V5_hardening.csv   # re-evaluate a CSV
 """
 
-import ntplib
-import time
+import argparse
 import csv
-from datetime import datetime
-from collections import deque
-import sys
+import math
 import os
+import socket
+import statistics as st
+import sys
+import time
+from collections import defaultdict, deque
+from datetime import datetime
 
-# Configuration
-SERVERS = [
-    "172.16.3.35",
+import ntplib
+
+# --------------------------------------------------------------------------- configuration
+DUT = "172.16.3.35"
+REFERENCES = [
     "time.cloudflare.com",
     "time.google.com",
     "0.de.pool.ntp.org",
-    "1.de.pool.ntp.org"
+    "1.de.pool.ntp.org",
 ]
+INTERVAL = 5          # s between rounds
+DURATION = 1800       # s
+TIMEOUT = 2           # s per query
+SPIKE_US = 500        # DUT residual above this counts as a spike
+SPARK_WIDTH = 50
 
-INTERVAL = 5  # Seconds between measurements
-DURATION = 1800  # 30 minutes
-CHART_WIDTH = 60  # Characters wide
-CHART_HEIGHT = 15  # Lines tall
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DOC_DIR = os.path.join(SCRIPT_DIR, "documents")
+CSV_FILE = os.path.join(DOC_DIR, "ntp_monitor.csv")
+PLOT_FILE = os.path.join(DOC_DIR, "ntp_offset.png")
 
-CSV_FILE = "documents/ntp_monitor.csv"
-
-# Circular buffers for stripchart
-buffers = {srv: deque(maxlen=CHART_WIDTH) for srv in SERVERS}
-max_offset = 2000  # Initial scale
-client = ntplib.NTPClient()
+CSV_HEADER = ["timestamp", "server", "offset_ms", "delay_ms", "stratum",
+              "round", "ip", "leap", "status"]
 
 
-def scale_to_chart(offset_ms, max_val=2000):
-    """Convert offset to chart position (0-14)"""
-    if offset_ms is None:
+# --------------------------------------------------------------------------- helpers
+def pct(values, p):
+    """Percentile with linear interpolation (p in 0..100)."""
+    if not values:
+        return float("nan")
+    s = sorted(values)
+    k = (len(s) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def linfit(xs, ys):
+    """Least squares y = a + b*x; returns (a, b)."""
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx else 0.0
+    return my - b * mx, b
+
+
+def resolve(host):
+    """Resolve once so pool names stay on one server for the whole run."""
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
         return None
-    pos = int((offset_ms / max_val) * (CHART_HEIGHT - 1))
-    return max(0, min(CHART_HEIGHT - 1, pos))
 
 
-def draw_stripchart(buffers, max_offset, spike_count):
-    """Draw ASCII stripchart for live display"""
-    lines = []
-
-    # Title
-    lines.append("=" * 80)
-    lines.append("NTP OFFSET STRIPCHART MONITOR (Real-Time)")
-    lines.append("=" * 80)
-
-    # Chart for each server
-    for idx, server in enumerate(SERVERS):
-        buffer = buffers[server]
-
-        # Server name
-        lines.append(f"\n[{idx + 1}] {server:25}")
-        lines.append("-" * 80)
-
-        # Chart rows (top to bottom = high to low offset)
-        for row in range(CHART_HEIGHT):
-            line = "| "
-            for col, offset in enumerate(buffer):
-                if offset is not None:
-                    pos = scale_to_chart(offset, max_offset)
-                    if pos == (CHART_HEIGHT - 1 - row):
-                        line += "#"  # Filled block at this row
-                    elif pos > (CHART_HEIGHT - 1 - row):
-                        line += "."  # Dot below this row
-                    else:
-                        line += " "
-                else:
-                    line += " "
-            line += " |"
-            lines.append(line)
-
-        # Min/Max/Avg
-        valid = [o for o in buffer if o is not None]
-        if valid:
-            min_o = min(valid)
-            max_o = max(valid)
-            avg_o = sum(valid) / len(valid)
-            lines.append(f"| min: {min_o:8.2f} ms | avg: {avg_o:8.2f} ms | max: {max_o:8.2f} ms |")
+def sparkline(values, width=SPARK_WIDTH):
+    """Auto-scaled unicode sparkline of the last `width` values (None = gap)."""
+    blocks = " ▁▂▃▄▅▆▇█"
+    vals = list(values)[-width:]
+    valid = [v for v in vals if v is not None]
+    if not valid:
+        return ""
+    lo, hi = min(valid), max(valid)
+    span = (hi - lo) or 1.0
+    out = []
+    for v in vals:
+        if v is None:
+            out.append("·")
         else:
-            lines.append("| min: --- ms | avg: --- ms | max: --- ms |")
-
-    # Footer
-    lines.append("=" * 80)
-    lines.append(f"Scale: 0 to {max_offset} ms | Samples: {len(buffers['172.16.3.35'])} | Spikes: {spike_count}")
-    lines.append("Press Ctrl+C to stop and generate final plot...")
-
-    return "\n".join(lines)
+            out.append(blocks[1 + int((v - lo) / span * (len(blocks) - 2))])
+    return "".join(out)
 
 
 def clear_screen():
-    """Clear terminal"""
-    os.system('clear' if os.name != 'nt' else 'cls')
+    os.system("cls" if os.name == "nt" else "clear")
 
 
-def generate_final_plot(buffers, spike_count, total_samples):
-    """Generate final comparison plot with all servers (reads from CSV for complete data)"""
+# --------------------------------------------------------------------------- measurement
+def query(client, host, ip):
+    """One NTP query. Returns a dict for the CSV row."""
+    ts = datetime.now().isoformat()
+    row = {"timestamp": ts, "server": host, "ip": ip or "", "offset_ms": "", "delay_ms": "",
+           "stratum": "", "leap": "", "status": ""}
+    if ip is None:
+        row["status"] = "dns"
+        return row
     try:
-        import matplotlib.pyplot as plt
-        import numpy as np
-        import pandas as pd
-
-        # Read all data from CSV file for complete picture
-        df = pd.read_csv(CSV_FILE)
-        
-        fig, axes = plt.subplots(5, 1, figsize=(14, 12), sharex=True)
-        fig.suptitle('NTP Offset Comparison - Final Results (All Measurements)', fontsize=14, fontweight='bold')
-
-        colors = ['red', 'blue', 'green', 'orange', 'purple']
-
-        for idx, (server, ax) in enumerate(zip(SERVERS, axes)):
-            # Get all data for this server from CSV
-            server_data = df[df['server'] == server].copy()
-            server_data['offset_ms'] = pd.to_numeric(server_data['offset_ms'], errors='coerce')
-            
-            # Remove NaN values
-            server_data = server_data.dropna(subset=['offset_ms'])
-            offsets = server_data['offset_ms'].values
-            x = np.arange(len(offsets))
-
-            if len(offsets) > 0:
-                ax.plot(x, offsets, marker='o', linestyle='-',
-                        color=colors[idx], label=server, markersize=3, alpha=0.7)
-                ax.set_ylabel('Offset (ms)')
-                ax.grid(True, alpha=0.3)
-                ax.legend(loc='upper right')
-
-                # Add statistics
-                min_o = np.min(offsets)
-                max_o = np.max(offsets)
-                avg_o = np.mean(offsets)
-                std_o = np.std(offsets)
-
-                stats_text = f'n={len(offsets)} | min:{min_o:.1f} | avg:{avg_o:.1f} | max:{max_o:.1f} | σ:{std_o:.1f} ms'
-                ax.text(0.02, 0.95, stats_text, transform=ax.transAxes,
-                        verticalalignment='top', fontsize=9, bbox=dict(boxstyle='round',
-                                                                       facecolor='wheat', alpha=0.5))
-            else:
-                ax.text(0.5, 0.5, 'NO DATA', ha='center', va='center')
-                ax.set_ylabel('Offset (ms)')
-
-        axes[-1].set_xlabel(f'Sample Number (Total: {len(df) // 5} measurements per server)')
-        plt.tight_layout()
-
-        # Save plot
-        plot_file = "documents/ntp_offset.png"
-        plt.savefig(plot_file, dpi=150, bbox_inches='tight')
-        print(f"\nFinal plot saved: {plot_file}")
-        print(f"Plot includes ALL {len(df)} CSV records (~{len(df)//5} per server)")
-        plt.close()
-
-    except ImportError:
-        print("\nMatplotlib or pandas not installed. Skipping plot generation.")
-        print("Install with: pip install matplotlib numpy pandas")
+        r = client.request(ip, version=4, timeout=TIMEOUT)
+    except ntplib.NTPException:
+        row["status"] = "timeout"
+        return row
+    except OSError as e:
+        row["status"] = f"error:{e.__class__.__name__}"
+        return row
+    row.update(offset_ms=r.offset * 1000.0, delay_ms=r.delay * 1000.0,
+               stratum=r.stratum, leap=r.leap)
+    if r.stratum == 0:
+        row["status"] = "kod:" + ntplib.ref_id_to_text(r.ref_id, 0).strip("\x00")
+    elif r.leap == 3:
+        row["status"] = "unsync"
+    else:
+        row["status"] = "ok"
+    return row
 
 
-def monitor():
-    """Main monitoring loop"""
-    global max_offset
+def monitor(duration, interval):
+    servers = [DUT] + REFERENCES
+    ips = {s: resolve(s) for s in servers}
+    client = ntplib.NTPClient()
 
-    # CSV header
-    with open(CSV_FILE, "w", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["timestamp", "server", "offset_ms", "delay_ms", "stratum"])
+    res = time.get_clock_info("time").resolution
+    if res > 1e-5:
+        print(f"WARNING: time.time() resolution is {res * 1e3:.1f} ms on this Python. "
+              "Use Python 3.13+ on Windows for µs timestamps.")
+        time.sleep(3)
 
-    start_time = time.time()
-    sample_count = 0
-    spike_count = 0
-    last_offset = {}
+    os.makedirs(DOC_DIR, exist_ok=True)
+    f = open(CSV_FILE, "w", newline="")
+    writer = csv.DictWriter(f, fieldnames=CSV_HEADER)
+    writer.writeheader()
 
-    print("NTP Offset Monitor - Initializing...")
-    time.sleep(2)
+    hist = {s: deque(maxlen=SPARK_WIDTH) for s in REFERENCES}  # DUT - ref per round
+    last = {}
+    counts = defaultdict(lambda: defaultdict(int))
+    start = time.time()
+    rnd = 0
 
     try:
-        while time.time() - start_time < DURATION:
-            now = datetime.now()
-            elapsed = time.time() - start_time
+        while time.time() - start < duration:
+            t0 = time.time()
+            rows = {}
+            for s in servers:
+                row = query(client, s, ips[s])
+                row["round"] = rnd
+                writer.writerow(row)
+                counts[s][row["status"].split(":")[0]] += 1
+                rows[s] = row
+            f.flush()
 
-            clear_screen()
+            dut = rows[DUT]
+            for s in REFERENCES:
+                ok = dut["status"] == "ok" and rows[s]["status"] == "ok"
+                hist[s].append(dut["offset_ms"] - rows[s]["offset_ms"] if ok else None)
+            last = rows
 
-            # Status line
-            progress_pct = (elapsed / DURATION) * 100
-            print(
-                f"\nStatus: {progress_pct:.1f}% complete | Elapsed: {elapsed:.0f}s / {DURATION}s | Samples: {sample_count}\n")
-
-            # Measure all servers
-            for server in SERVERS:
-                try:
-                    r = client.request(server, version=4, timeout=3)
-                    offset = r.offset * 1000  # Convert to ms
-                    delay = r.delay * 1000
-
-                    # Detect spikes
-                    if server in last_offset:
-                        delta = abs(offset - last_offset[server])
-                        if delta > 200:  # 200ms jump
-                            spike_count += 1
-
-                    last_offset[server] = offset
-
-                    # Update buffer
-                    buffers[server].append(offset)
-
-                    # Update scale
-                    if offset > max_offset * 0.8:
-                        max_offset = max(max_offset, offset * 1.2)
-
-                    # Log to CSV
-                    with open(CSV_FILE, "a", newline="") as f:
-                        writer = csv.writer(f)
-                        writer.writerow([now.isoformat(), server, offset, delay, r.stratum])
-
-                except Exception as e:
-                    buffers[server].append(None)
-
-            # Draw chart
-            print(draw_stripchart(buffers, max_offset, spike_count))
-
-            sample_count += 1
-            time.sleep(INTERVAL)
-
+            draw_live(servers, ips, last, hist, counts, time.time() - start, duration, rnd)
+            rnd += 1
+            time.sleep(max(0.0, interval - (time.time() - t0)))
     except KeyboardInterrupt:
-        print("\n\nStopped by user - Generating final plot...\n")
+        print("\nStopped by user.")
+    finally:
+        f.close()
 
-    # Final statistics
-    print("\n" + "=" * 80)
-    print("MEASUREMENT COMPLETE - FINAL STATISTICS")
-    print("=" * 80)
-    print(f"Total samples: {sample_count}")
-    print(f"Total spikes (>200ms): {spike_count}")
-    print(f"Data saved to: {CSV_FILE}")
+    print(f"\nData saved to: {CSV_FILE}\n")
+    analyze(CSV_FILE, PLOT_FILE)
 
-    print("\nPer-Server Summary:")
-    print("-" * 80)
-    for server in SERVERS:
-        valid = [o for o in buffers[server] if o is not None]
-        if valid:
-            print(
-                f"{server:25} | min: {min(valid):8.2f} | avg: {sum(valid) / len(valid):8.2f} | max: {max(valid):8.2f} ms")
+
+def draw_live(servers, ips, last, hist, counts, elapsed, duration, rnd):
+    clear_screen()
+    out = ["=" * 96,
+           f"NTP COMPARISON MONITOR  |  {elapsed:5.0f}/{duration} s  ({elapsed / duration * 100:4.1f} %)"
+           f"  |  round {rnd + 1}  |  DUT {DUT}",
+           "=" * 96,
+           f"{'server':22} {'ip':16} {'offset ms':>10} {'delay ms':>9} {'st':>3} "
+           f"{'DUT-ref ms':>11}  {'ok/fail':>8}  status"]
+    for s in servers:
+        r = last.get(s, {})
+        off = f"{r['offset_ms']:10.3f}" if r.get("status") == "ok" else f"{'---':>10}"
+        dly = f"{r['delay_ms']:9.3f}" if r.get("status") == "ok" else f"{'---':>9}"
+        diff = ""
+        if s in hist and hist[s] and hist[s][-1] is not None:
+            diff = f"{hist[s][-1]:+11.3f}"
+        ok = counts[s]["ok"]
+        fail = sum(v for k, v in counts[s].items() if k != "ok")
+        out.append(f"{s:22} {ips[s] or '-':16} {off} {dly} {str(r.get('stratum', '')):>3} "
+                   f"{diff:>11}  {ok:>4}/{fail:<3}  {r.get('status', '')}")
+    out.append("-" * 96)
+    out.append("DUT - reference, last rounds (auto-scaled per line):")
+    for s in REFERENCES:
+        valid = [v for v in hist[s] if v is not None]
+        rng = f"{min(valid):+7.2f} .. {max(valid):+7.2f} ms" if valid else ""
+        out.append(f"  {s:20} {sparkline(hist[s]):{SPARK_WIDTH}}  {rng}")
+    out.append("=" * 96)
+    out.append("Ctrl+C stops and writes the final statistics and plot.")
+    print("\n".join(out))
+
+
+# --------------------------------------------------------------------------- analysis
+def load(path):
+    """Returns {round_key: {server: row}} with float fields; works with old CSVs too."""
+    rounds = defaultdict(dict)
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            status = r.get("status") or "ok"
+            key = r.get("round") or r["timestamp"]   # old files: one timestamp per round
+            r["status"] = status
+            r["t"] = datetime.fromisoformat(r["timestamp"]).timestamp()
+            if status == "ok":
+                r["offset_ms"] = float(r["offset_ms"])
+                r["delay_ms"] = float(r["delay_ms"])
+            rounds[key][r["server"]] = r
+    return [rounds[k] for k in sorted(rounds, key=lambda k: min(x["t"] for x in rounds[k].values()))]
+
+
+def analyze(path, plot_path):
+    rounds = load(path)
+    servers = []
+    for rd in rounds:
+        for s in rd:
+            if s not in servers:
+                servers.append(s)
+    dut = DUT if DUT in servers else servers[0]
+    refs = [s for s in servers if s != dut]
+
+    t_start = rounds[0][next(iter(rounds[0]))]["t"]
+    t_end = rounds[-1][next(iter(rounds[-1]))]["t"]
+    print("=" * 96)
+    print(f"RESULTS  {os.path.basename(path)}  |  {len(rounds)} rounds over {(t_end - t_start) / 60:.1f} min"
+          f"  |  DUT {dut}")
+    print("=" * 96)
+
+    # Per-server raw values (all against the client clock)
+    print(f"\n{'server':22} {'n ok':>5} {'fail':>5} {'kod':>4}  {'delay med':>9} {'p95':>8} {'max':>8} ms"
+          f"   {'offset min':>10} {'avg':>9} {'max':>9} ms")
+    for s in servers:
+        rows = [rd[s] for rd in rounds if s in rd]
+        ok = [r for r in rows if r["status"] == "ok"]
+        kod = sum(1 for r in rows if r["status"].startswith("kod"))
+        fail = len(rows) - len(ok)
+        if ok:
+            d = [r["delay_ms"] for r in ok]
+            o = [r["offset_ms"] for r in ok]
+            print(f"{s:22} {len(ok):5} {fail:5} {kod:4}  {st.median(d):9.3f} {pct(d, 95):8.3f} {max(d):8.3f}"
+                  f"      {min(o):10.3f} {st.mean(o):9.3f} {max(o):9.3f}")
         else:
-            print(f"{server:25} | NO DATA")
+            print(f"{s:22} {0:5} {fail:5} {kod:4}  no valid replies")
 
-    # Generate final plot
-    print("\n" + "=" * 80)
-    generate_final_plot(buffers, spike_count, sample_count)
-    print("=" * 80)
+    # DUT vs each reference in the same round
+    print(f"\nDUT - reference (same round, client clock cancels):")
+    print(f"{'reference':22} {'n':>5} {'median':>9} {'mean':>9} {'σ':>8} {'p5':>9} {'p95':>9} ms")
+    diffs = {}
+    for s in refs:
+        pairs = [(rd[dut]["t"], rd[dut]["offset_ms"] - rd[s]["offset_ms"]) for rd in rounds
+                 if dut in rd and s in rd and rd[dut]["status"] == "ok" and rd[s]["status"] == "ok"]
+        diffs[s] = pairs
+        if len(pairs) >= 2:
+            v = [p[1] for p in pairs]
+            print(f"{s:22} {len(v):5} {st.median(v):+9.3f} {st.mean(v):+9.3f} {st.pstdev(v):8.3f}"
+                  f" {pct(v, 5):+9.3f} {pct(v, 95):+9.3f}")
+
+    # DUT alone after removing the client clock's offset + linear drift
+    dut_ok = [(rd[dut]["t"], rd[dut]["offset_ms"], rd[dut]["delay_ms"]) for rd in rounds
+              if dut in rd and rd[dut]["status"] == "ok"]
+    resid = []
+    if len(dut_ok) >= 3:
+        ts = [x[0] for x in dut_ok]
+        a, b = linfit(ts, [x[1] for x in dut_ok])
+        resid = [(t, (o - (a + b * t)) * 1000.0) for t, o, _ in dut_ok]   # µs
+        r = [x[1] for x in resid]
+        ar = [abs(x) for x in r]
+        steps = [abs(r[i] - r[i - 1]) for i in range(1, len(r))]
+        spikes = sum(1 for x in ar if x > SPIKE_US)
+        print(f"\nDUT residual after removing the client clock (offset + drift {b * 1e3:+.1f} ppm):")
+        print(f"  RMS {math.sqrt(st.mean([x * x for x in r])):7.1f} µs   p95 |r| {pct(ar, 95):7.1f} µs"
+              f"   max |r| {max(ar):7.1f} µs   step median {st.median(steps):6.1f} µs"
+              f"   spikes >{SPIKE_US} µs: {spikes}")
+        print("  (upper bound: includes the client's own timestamp noise and clock wander)")
+    print("=" * 96)
+
+    plot(path, plot_path, rounds, servers, dut, refs, diffs, resid, t_start)
+
+
+def plot(path, plot_path, rounds, servers, dut, refs, diffs, resid, t0):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib not installed, skipping plot (pip install matplotlib)")
+        return
+
+    colors = dict(zip(servers, ["red", "blue", "green", "orange", "purple", "brown", "gray"]))
+    fig, axes = plt.subplots(4, 1, figsize=(14, 14), sharex=True)
+    fig.suptitle(f"NTP comparison  ({os.path.basename(path)}, DUT {dut})", fontsize=13, fontweight="bold")
+    m = lambda t: (t - t0) / 60.0
+
+    ax = axes[0]
+    for s in servers:
+        pts = [(rd[s]["t"], rd[s]["offset_ms"]) for rd in rounds if s in rd and rd[s]["status"] == "ok"]
+        if pts:
+            ax.plot([m(p[0]) for p in pts], [p[1] for p in pts], ".-", ms=2, lw=0.7,
+                    color=colors[s], label=s)
+    ax.set_ylabel("offset vs client [ms]")
+    ax.set_title("Raw offsets (common trend = client clock)", fontsize=10)
+    ax.legend(loc="upper left", fontsize=8)
+    ax.grid(alpha=0.3)
+
+    ax = axes[1]
+    for s in refs:
+        pts = diffs.get(s, [])
+        if pts:
+            v = [p[1] for p in pts]
+            ax.plot([m(p[0]) for p in pts], v, ".-", ms=2, lw=0.7, color=colors[s],
+                    label=f"{s}  median {st.median(v):+.2f} ms")
+    ax.axhline(0, color="black", lw=0.8)
+    ax.set_ylabel("DUT - ref [ms]")
+    ax.set_title("DUT minus reference (same round)", fontsize=10)
+    ax.legend(loc="upper left", fontsize=8)
+    ax.grid(alpha=0.3)
+    # keep single outliers from flattening the plot
+    allv = [p[1] for s in refs for p in diffs.get(s, [])]
+    if allv:
+        lo, hi = pct(allv, 1), pct(allv, 99)
+        pad = max(0.5, (hi - lo) * 0.3)
+        ax.set_ylim(lo - pad, hi + pad)
+
+    ax = axes[2]
+    if resid:
+        r = [x[1] for x in resid]
+        ax.plot([m(x[0]) for x in resid], r, ".-", ms=2, lw=0.7, color=colors[dut])
+        rms = math.sqrt(st.mean([x * x for x in r]))
+        ax.set_title(f"DUT residual after removing client offset + drift  (RMS {rms:.1f} µs)", fontsize=10)
+    ax.axhline(0, color="black", lw=0.8)
+    ax.set_ylabel("residual [µs]")
+    ax.grid(alpha=0.3)
+
+    ax = axes[3]
+    for s in servers:
+        pts = [(rd[s]["t"], rd[s]["delay_ms"]) for rd in rounds if s in rd and rd[s]["status"] == "ok"]
+        if pts:
+            ax.plot([m(p[0]) for p in pts], [p[1] for p in pts], ".", ms=2, color=colors[s], label=s)
+    ax.set_yscale("log")
+    ax.set_ylabel("round-trip delay [ms]")
+    ax.set_xlabel("time since start [min]")
+    ax.legend(loc="upper left", fontsize=8)
+    ax.grid(alpha=0.3, which="both")
+
+    plt.tight_layout()
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"Plot saved: {plot_path}")
+
+
+# --------------------------------------------------------------------------- main
+def main():
+    # A real console prints µ/σ/▁ fine; redirected output on Windows is cp1252 → replace, don't crash
+    sys.stdout.reconfigure(errors="replace")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--duration", type=int, default=DURATION, help="run length in s")
+    p.add_argument("--interval", type=float, default=INTERVAL, help="s between rounds")
+    p.add_argument("--analyze", metavar="CSV", help="only evaluate an existing CSV")
+    p.add_argument("--plot", metavar="PNG", help="plot file for --analyze (default: next to the CSV)")
+    a = p.parse_args()
+
+    if a.analyze:
+        out = a.plot or os.path.splitext(a.analyze)[0].replace("ntp_monitor", "ntp_offset") + "_analysis.png"
+        analyze(a.analyze, out)
+    else:
+        monitor(a.duration, a.interval)
 
 
 if __name__ == "__main__":
-    try:
-        monitor()
-        sys.exit(0)
-    except Exception as e:
-        print(f"\nError: {e}", file=sys.stderr)
-        sys.exit(1)
+    main()
