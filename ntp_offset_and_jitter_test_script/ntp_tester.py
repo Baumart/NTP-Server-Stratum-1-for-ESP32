@@ -40,6 +40,7 @@ INTERVAL = 5          # s between rounds
 DURATION = 1800       # s
 TIMEOUT = 2           # s per query
 SPIKE_US = 500        # DUT residual above this counts as a spike
+DELAY_FILTER_US = 150  # DUT samples slower than median delay + this are left out of the filtered RMS
 KOD_BACKOFF = 64      # s an address is left alone after a Kiss-o'-Death
 TIMEOUT_BAN_COUNT = 3  # consecutive timeouts before an address is benched ...
 TIMEOUT_BAN = 300      # ... for this many s
@@ -359,6 +360,19 @@ def analyze(path, plot_path):
         print(f"  RMS {math.sqrt(st.mean([x * x for x in r])):7.1f} µs   p95 |r| {pct(ar, 95):7.1f} µs"
               f"   max |r| {max(ar):7.1f} µs   step median {st.median(steps):6.1f} µs"
               f"   spikes >{SPIKE_US} µs: {spikes}")
+        # Robust view: a slow packet (queueing on the client or the LAN) is usually slow in one
+        # direction only and shifts the offset by up to half its extra delay. NTP's clock filter
+        # discards such samples by delay; do the same here.
+        med = st.median(r)
+        rsig = 1.4826 * st.median([abs(x - med) for x in r])
+        dly = [x[2] for x in dut_ok]
+        dcut = st.median(dly) + DELAY_FILTER_US / 1000.0
+        rf = [x for x, d in zip(r, dly) if d <= dcut]
+        print(f"  robust σ (MAD) {rsig:6.1f} µs   RMS of samples with delay ≤ median + {DELAY_FILTER_US} µs:"
+              f" {math.sqrt(st.mean([x * x for x in rf])):6.1f} µs ({len(r) - len(rf)} slow samples dropped)")
+        if len(r) > 2:
+            print(f"  correlation delay ↔ residual {st.correlation(dly, r):+.2f}"
+                  "  (strongly negative = outliers come from slow packets, not from the server)")
         print("  (upper bound: includes the client's own timestamp noise and clock wander)")
     print("=" * 96)
 
