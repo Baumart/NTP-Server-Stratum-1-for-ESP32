@@ -14,7 +14,7 @@ import os
 
 # Configuration
 SERVERS = [
-    "10.0.0.13",
+    "172.16.3.35",
     "time.cloudflare.com",
     "time.google.com",
     "0.de.pool.ntp.org",
@@ -88,7 +88,7 @@ def draw_stripchart(buffers, max_offset, spike_count):
 
     # Footer
     lines.append("=" * 80)
-    lines.append(f"Scale: 0 to {max_offset} ms | Samples: {len(buffers['10.0.0.13'])} | Spikes: {spike_count}")
+    lines.append(f"Scale: 0 to {max_offset} ms | Samples: {len(buffers['172.16.3.35'])} | Spikes: {spike_count}")
     lines.append("Press Ctrl+C to stop and generate final plot...")
 
     return "\n".join(lines)
