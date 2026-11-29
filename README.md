@@ -631,14 +631,22 @@ time.google.com           |   +0.50        |   1.31    |   +0.63        |   1.58
 ESP32 alone, after removing the PC's linear drift (residual = jitter seen by the client):
 
 ```
-                          |   V4     |   V5
---------------------------|----------|---------
-residual RMS              |  22 µs   |  11 µs
-residual p95              |  44 µs   |  24 µs
-round-trip delay median   | 434 µs   | 187 µs
-round-trip delay p95      | 519 µs   | 240 µs
-round-trip delay max      | 890 µs   | 350 µs
+                                   |   V4     |   V5     |  V5.1 (same firmware, new tester)
+-----------------------------------|----------|----------|----------
+residual RMS                       |  22 µs   |  11 µs   |  21 µs  (3 slow packets, see below)
+residual robust σ (MAD)            |  22 µs   | 5.6 µs   | 6.6 µs
+residual RMS, slow packets dropped |  22 µs   | 9.8 µs   |  12 µs
+residual p95                       |  44 µs   |  24 µs   |  31 µs
+round-trip delay median            | 434 µs   | 187 µs   | 205 µs
+round-trip delay p95               | 519 µs   | 240 µs   | 276 µs
+round-trip delay max               | 890 µs   | 350 µs   | 925 µs
 ```
+
+V5.1: at minute 11, three consecutive packets took 430–925 µs instead of ≈ 200 µs, and their offsets
+were off by −106 to −291 µs, roughly half of the extra delay. That is a delay asymmetry on the client
+or LAN side (queueing in one direction), not an error of the server: the correlation between delay
+and residual is −0.59. NTP clients filter such samples by delay, and the tester now reports the
+filtered figures too. Pool references in V5.1 rotate over 55 and 68 addresses (see the tester notes).
 
 **Key Results:**
 - **Agreement:** within 0.5 ms of Cloudflare/Google (the limit of what internet references can resolve)
@@ -657,11 +665,14 @@ The measurements come from [`ntp_tester.py`](ntp_offset_and_jitter_test_script/n
 ```
 python ntp_tester.py                               # 30 min run, live table + final report and plot
 python ntp_tester.py --duration 600 --interval 2   # custom length / rate
+python ntp_tester.py --out documents/test.csv      # write a new run somewhere else
 python ntp_tester.py --analyze documents/ntp_monitor_V5_hardening.csv   # re-evaluate an old CSV
 ```
 
 The report contains DUT − reference per round, the DUT residual after removing the client clock's
-offset and drift, and delay statistics; the plot shows the same four views over time.
+offset and drift (plain RMS, robust σ and delay-filtered RMS), and delay statistics; the plot shows
+the same four views over time. Pool names are queried round-robin over every address DNS returns,
+and addresses that send a Kiss-o'-Death are left alone for 64 s, so the public pool is not hammered.
 
 **Performance Plots:**
 
@@ -679,6 +690,9 @@ offset and drift, and delay statistics; the plot shows the same four views over 
 
 **V5 (MCPWM capture, T3 compensation, hardening):**
 ![image](ntp_offset_and_jitter_test_script/documents/ntp_offset_V5_hardening.png)
+
+**V5.1 (same firmware, new tester with residual and delay views):**
+![image](ntp_offset_and_jitter_test_script/documents/ntp_offset_V5_1_tester.png)
 ---
 
 ## Dependencies

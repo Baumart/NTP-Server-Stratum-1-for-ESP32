@@ -40,6 +40,14 @@ INTERVAL = 5          # s between rounds
 DURATION = 1800       # s
 TIMEOUT = 2           # s per query
 SPIKE_US = 500        # DUT residual above this counts as a spike
+DELAY_FILTER_US = 150  # DUT samples slower than median delay + this are left out of the filtered RMS
+KOD_BACKOFF = 64      # s an address is left alone after a Kiss-o'-Death
+TIMEOUT_BAN_COUNT = 3  # consecutive timeouts before an address is benched ...
+TIMEOUT_BAN = 300      # ... for this many s
+# Pool names: every address DNS returns is collected and queried round-robin, so each pool
+# server only sees a fraction of the queries. A single pool server polled every 5 s answers
+# with KoD RATE and then goes silent (seen in a run on 2026-11-29).
+IS_POOL = lambda host: "pool.ntp.org" in host
 SPARK_WIDTH = 50
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -72,11 +80,59 @@ def linfit(xs, ys):
 
 
 def resolve(host):
-    """Resolve once so pool names stay on one server for the whole run."""
+    """Resolve a host name to one IPv4 address (None on failure)."""
     try:
         return socket.gethostbyname(host)
     except OSError:
         return None
+
+
+def resolve_all(host):
+    """All IPv4 addresses DNS returns for host (empty list on failure)."""
+    try:
+        return sorted({ai[4][0] for ai in socket.getaddrinfo(host, 123, socket.AF_INET, socket.SOCK_DGRAM)})
+    except OSError:
+        return []
+
+
+class AddressPicker:
+    """Chooses the address to query per server: fixed for normal hosts, round-robin over all
+    known addresses for pool names; addresses that sent KoD or keep timing out are benched."""
+
+    def __init__(self):
+        self.known = defaultdict(list)       # host -> addresses seen so far
+        self.benched = {}                    # ip -> time.time() until which it is skipped
+        self.timeouts = defaultdict(int)     # ip -> consecutive timeouts
+        self.next = defaultdict(int)         # host -> round-robin index
+
+    def pick(self, host):
+        if IS_POOL(host):
+            for ip in resolve_all(host):
+                if ip not in self.known[host]:
+                    self.known[host].append(ip)
+        elif not self.known[host]:
+            ip = resolve(host)
+            if ip:
+                self.known[host].append(ip)
+        now = time.time()
+        usable = [ip for ip in self.known[host] if self.benched.get(ip, 0) <= now]
+        if not usable:
+            return None, bool(self.known[host])          # (no address, all benched?)
+        ip = usable[self.next[host] % len(usable)]
+        self.next[host] += 1
+        return ip, False
+
+    def report(self, ip, status):
+        if status.startswith("kod"):
+            self.benched[ip] = time.time() + KOD_BACKOFF
+            self.timeouts[ip] = 0
+        elif status == "timeout":
+            self.timeouts[ip] += 1
+            if self.timeouts[ip] >= TIMEOUT_BAN_COUNT:
+                self.benched[ip] = time.time() + TIMEOUT_BAN
+                self.timeouts[ip] = 0
+        else:
+            self.timeouts[ip] = 0
 
 
 def sparkline(values, width=SPARK_WIDTH):
@@ -121,7 +177,8 @@ def query(client, host, ip):
     row.update(offset_ms=r.offset * 1000.0, delay_ms=r.delay * 1000.0,
                stratum=r.stratum, leap=r.leap)
     if r.stratum == 0:
-        row["status"] = "kod:" + ntplib.ref_id_to_text(r.ref_id, 0).strip("\x00")
+        code = r.ref_id.to_bytes(4, "big").decode("ascii", "replace").strip("\x00 ")
+        row["status"] = "kod:" + code
     elif r.leap == 3:
         row["status"] = "unsync"
     else:
@@ -129,9 +186,10 @@ def query(client, host, ip):
     return row
 
 
-def monitor(duration, interval):
+def monitor(duration, interval, csv_file=CSV_FILE, plot_file=PLOT_FILE):
     servers = [DUT] + REFERENCES
-    ips = {s: resolve(s) for s in servers}
+    picker = AddressPicker()
+    ips = {s: None for s in servers}    # last address used, for the live table
     client = ntplib.NTPClient()
 
     res = time.get_clock_info("time").resolution
@@ -140,8 +198,8 @@ def monitor(duration, interval):
               "Use Python 3.13+ on Windows for µs timestamps.")
         time.sleep(3)
 
-    os.makedirs(DOC_DIR, exist_ok=True)
-    f = open(CSV_FILE, "w", newline="")
+    os.makedirs(os.path.dirname(os.path.abspath(csv_file)), exist_ok=True)
+    f = open(csv_file, "w", newline="")
     writer = csv.DictWriter(f, fieldnames=CSV_HEADER)
     writer.writeheader()
 
@@ -156,7 +214,16 @@ def monitor(duration, interval):
             t0 = time.time()
             rows = {}
             for s in servers:
-                row = query(client, s, ips[s])
+                ip, all_benched = picker.pick(s)
+                if all_benched:
+                    row = {"timestamp": datetime.now().isoformat(), "server": s, "ip": "",
+                           "offset_ms": "", "delay_ms": "", "stratum": "", "leap": "",
+                           "status": "backoff"}
+                else:
+                    row = query(client, s, ip)
+                    if ip:
+                        picker.report(ip, row["status"])
+                        ips[s] = ip
                 row["round"] = rnd
                 writer.writerow(row)
                 counts[s][row["status"].split(":")[0]] += 1
@@ -177,8 +244,8 @@ def monitor(duration, interval):
     finally:
         f.close()
 
-    print(f"\nData saved to: {CSV_FILE}\n")
-    analyze(CSV_FILE, PLOT_FILE)
+    print(f"\nData saved to: {csv_file}\n")
+    analyze(csv_file, plot_file)
 
 
 def draw_live(servers, ips, last, hist, counts, elapsed, duration, rnd):
@@ -197,7 +264,7 @@ def draw_live(servers, ips, last, hist, counts, elapsed, duration, rnd):
         if s in hist and hist[s] and hist[s][-1] is not None:
             diff = f"{hist[s][-1]:+11.3f}"
         ok = counts[s]["ok"]
-        fail = sum(v for k, v in counts[s].items() if k != "ok")
+        fail = sum(v for k, v in counts[s].items() if k not in ("ok", "backoff"))
         out.append(f"{s:22} {ips[s] or '-':16} {off} {dly} {str(r.get('stratum', '')):>3} "
                    f"{diff:>11}  {ok:>4}/{fail:<3}  {r.get('status', '')}")
     out.append("-" * 96)
@@ -246,20 +313,23 @@ def analyze(path, plot_path):
     print("=" * 96)
 
     # Per-server raw values (all against the client clock)
-    print(f"\n{'server':22} {'n ok':>5} {'fail':>5} {'kod':>4}  {'delay med':>9} {'p95':>8} {'max':>8} ms"
-          f"   {'offset min':>10} {'avg':>9} {'max':>9} ms")
+    print(f"\n{'server':22} {'n ok':>5} {'fail':>5} {'kod':>4} {'skip':>4} {'ips':>3}  {'delay med':>9}"
+          f" {'p95':>8} {'max':>8} ms   {'offset min':>10} {'avg':>9} {'max':>9} ms")
     for s in servers:
         rows = [rd[s] for rd in rounds if s in rd]
         ok = [r for r in rows if r["status"] == "ok"]
         kod = sum(1 for r in rows if r["status"].startswith("kod"))
-        fail = len(rows) - len(ok)
+        skip = sum(1 for r in rows if r["status"] == "backoff")
+        fail = len(rows) - len(ok) - skip
+        nip = len({r.get("ip") for r in rows if r.get("ip")})
+        head = f"{s:22} {len(ok):5} {fail:5} {kod:4} {skip:4} {nip:3}"
         if ok:
             d = [r["delay_ms"] for r in ok]
             o = [r["offset_ms"] for r in ok]
-            print(f"{s:22} {len(ok):5} {fail:5} {kod:4}  {st.median(d):9.3f} {pct(d, 95):8.3f} {max(d):8.3f}"
+            print(f"{head}  {st.median(d):9.3f} {pct(d, 95):8.3f} {max(d):8.3f}"
                   f"      {min(o):10.3f} {st.mean(o):9.3f} {max(o):9.3f}")
         else:
-            print(f"{s:22} {0:5} {fail:5} {kod:4}  no valid replies")
+            print(f"{head}  no valid replies")
 
     # DUT vs each reference in the same round
     print(f"\nDUT - reference (same round, client clock cancels):")
@@ -290,6 +360,19 @@ def analyze(path, plot_path):
         print(f"  RMS {math.sqrt(st.mean([x * x for x in r])):7.1f} µs   p95 |r| {pct(ar, 95):7.1f} µs"
               f"   max |r| {max(ar):7.1f} µs   step median {st.median(steps):6.1f} µs"
               f"   spikes >{SPIKE_US} µs: {spikes}")
+        # Robust view: a slow packet (queueing on the client or the LAN) is usually slow in one
+        # direction only and shifts the offset by up to half its extra delay. NTP's clock filter
+        # discards such samples by delay; do the same here.
+        med = st.median(r)
+        rsig = 1.4826 * st.median([abs(x - med) for x in r])
+        dly = [x[2] for x in dut_ok]
+        dcut = st.median(dly) + DELAY_FILTER_US / 1000.0
+        rf = [x for x, d in zip(r, dly) if d <= dcut]
+        print(f"  robust σ (MAD) {rsig:6.1f} µs   RMS of samples with delay ≤ median + {DELAY_FILTER_US} µs:"
+              f" {math.sqrt(st.mean([x * x for x in rf])):6.1f} µs ({len(r) - len(rf)} slow samples dropped)")
+        if len(r) > 2:
+            print(f"  correlation delay ↔ residual {st.correlation(dly, r):+.2f}"
+                  "  (strongly negative = outliers come from slow packets, not from the server)")
         print("  (upper bound: includes the client's own timestamp noise and clock wander)")
     print("=" * 96)
 
@@ -374,6 +457,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--duration", type=int, default=DURATION, help="run length in s")
     p.add_argument("--interval", type=float, default=INTERVAL, help="s between rounds")
+    p.add_argument("--out", metavar="CSV", default=CSV_FILE, help="CSV for a new run (plot goes next to it)")
     p.add_argument("--analyze", metavar="CSV", help="only evaluate an existing CSV")
     p.add_argument("--plot", metavar="PNG", help="plot file for --analyze (default: next to the CSV)")
     a = p.parse_args()
@@ -382,7 +466,8 @@ def main():
         out = a.plot or os.path.splitext(a.analyze)[0].replace("ntp_monitor", "ntp_offset") + "_analysis.png"
         analyze(a.analyze, out)
     else:
-        monitor(a.duration, a.interval)
+        plot = a.plot or (PLOT_FILE if a.out == CSV_FILE else os.path.splitext(a.out)[0] + ".png")
+        monitor(a.duration, a.interval, a.out, plot)
 
 
 if __name__ == "__main__":
