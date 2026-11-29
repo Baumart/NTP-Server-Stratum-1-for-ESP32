@@ -651,6 +651,18 @@ round-trip delay max      | 890 µs   | 350 µs
 For µs-level verification measure from a host disciplined by chrony (ESP32 as `noselect` source)
 instead of a Windows PC.
 
+The measurements come from [`ntp_tester.py`](ntp_offset_and_jitter_test_script/ntp_tester.py)
+(`pip install ntplib matplotlib`, Python 3.13+ on Windows for µs timestamps):
+
+```
+python ntp_tester.py                               # 30 min run, live table + final report and plot
+python ntp_tester.py --duration 600 --interval 2   # custom length / rate
+python ntp_tester.py --analyze documents/ntp_monitor_V5_hardening.csv   # re-evaluate an old CSV
+```
+
+The report contains DUT − reference per round, the DUT residual after removing the client clock's
+offset and drift, and delay statistics; the plot shows the same four views over time.
+
 **Performance Plots:**
 
 **V1:**
