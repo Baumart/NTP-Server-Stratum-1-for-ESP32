@@ -7,18 +7,33 @@
 #include "timebase.h"
 #include "ubx.h"
 #include "leap.h"
+#include "gnss_guard.h"
+#include <esp_task_wdt.h>
 
 void gpsTask(void* param) {
   if (DEBUG_MODE) Serial.println("[gpsTask] Started");
 
-  // M9N needs a few seconds after UART power-on before it accepts configuration
-  vTaskDelay(pdMS_TO_TICKS(UBX_CFG_START_DELAY_MS));
+  // M9N needs a few seconds after UART power-on before it accepts configuration.
+  // Keep draining the UART meanwhile: otherwise the RX buffer fills up with sentences
+  // from boot, and TinyGPS would hand out a seconds-old time right after configuration.
+  const uint32_t waitStart = millis();
+  while (millis() - waitStart < UBX_CFG_START_DELAY_MS) {
+    while (gpsSerial.available()) {
+      const uint8_t b = (uint8_t)gpsSerial.read();
+      gps.encode((char)b);
+      if (feedUbx(b)) handleUbxFrame();
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
   configureReceiver();
+  esp_task_wdt_add(NULL);   // after the (long, ACK-waiting) configuration
 
   const uint32_t taskStartMillis   = millis();
   bool           watchdogTriggered = false;
 
   for (;;) {
+    esp_task_wdt_reset();
+
     // Dual-feed: every byte → TinyGPSPlus (NMEA) + UBX state machine
     while (gpsSerial.available()) {
       const uint8_t b = (uint8_t)gpsSerial.read();
@@ -32,7 +47,13 @@ void gpsTask(void* param) {
     if (xSemaphoreTake(gpsMutex, pdMS_TO_TICKS(1)) == pdTRUE) {
       if (isGpsTimeValid()) {
         const uint32_t epoch = gpsToEpoch();
-        if (epoch != gpsSnap.unixSec) nmeaEpochSeenUs = drainedUs;
+        if (epoch != gpsSnap.unixSec) {
+          const uint64_t gap  = drainedUs - nmeaEpochSeenUs;
+          const bool     cont = gpsSnap.unixSec != 0 && epoch == gpsSnap.unixSec + 1
+                             && gap > 500000ULL && gap < 1500000ULL;
+          nmeaContRun     = cont ? (nmeaContRun < 255 ? nmeaContRun + 1 : 255) : 0;
+          nmeaEpochSeenUs = drainedUs;
+        }
         gpsSnap.valid      = true;
         gpsSnap.unixSec    = epoch;
         gpsSnap.hour       = gps.time.hour();
@@ -43,10 +64,12 @@ void gpsTask(void* param) {
         gpsSnap.updateCount++;
       } else {
         gpsSnap.valid = false;
+        nmeaContRun   = 0;
       }
       xSemaphoreGive(gpsMutex);
     }
 
+    gnssGuardUpdate();
     updateLeapState();
     ppsProcess();
 

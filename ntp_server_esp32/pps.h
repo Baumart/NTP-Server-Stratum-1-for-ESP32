@@ -1,7 +1,7 @@
 // =============================================================================
 // pps.h — PPS ISR, edge qualification and oscillator rate learning
 //
-// The ISR stores only the raw esp_timer stamp in a small ring. gpsTask consumes
+// The ISR (or MCPWM capture callback) stores only the esp_timer stamp in a small ring. gpsTask consumes
 // the ring every loop (≤100 ms) and qualifies each edge against the whole-second
 // grid of the last accepted edge:
 //   - on grid (|residual| ≤ PPS_TOLERANCE_US, 1–3 s gap) → accepted
@@ -24,12 +24,17 @@ static volatile uint64_t ppsRing[PPS_RING];
 static volatile uint32_t ppsSeq = 0;
 static portMUX_TYPE      ppsMux = portMUX_INITIALIZER_UNLOCKED;
 
-void IRAM_ATTR handlePpsInterrupt() {
-  const uint64_t now = esp_timer_get_time();
+// Stores one edge stamp; called from the GPIO ISR or the MCPWM capture callback (capture.h)
+static inline void IRAM_ATTR ppsPushEdgeFromIsr(uint64_t t) {
   portENTER_CRITICAL_ISR(&ppsMux);
-  ppsRing[ppsSeq % PPS_RING] = now;
+  ppsRing[ppsSeq % PPS_RING] = t;
   ppsSeq++;
   portEXIT_CRITICAL_ISR(&ppsMux);
+}
+
+// GPIO interrupt path (EDGE_CAPTURE_MCPWM 0, or MCPWM setup failed): stamp includes ISR latency
+void IRAM_ATTR handlePpsInterrupt() {
+  ppsPushEdgeFromIsr(esp_timer_get_time());
 }
 
 // Owned by gpsTask — never touched by other tasks (they read timingState copies)

@@ -38,7 +38,7 @@ static void updateLeapState() {
   // Step 2: update leapState under timingMutex (sequential, never nested)
   if (xSemaphoreTake(timingMutex, pdMS_TO_TICKS(2)) != pdTRUE) return;
 
-  if (jammingState == 3 || timingState.quality == 0) {
+  if ((jammingState == 3 && timingState.quality >= 2) || timingState.quality == 0) {
     leapState.leapIndicator = 3;
     leapState.valid         = false;
   } else if (gpsValid && leapSValid) {
@@ -53,6 +53,10 @@ static void updateLeapState() {
     }
   } else if (timingState.holdover && leapState.valid) {
     // Holdover without NMEA: keep the last known leap state
+  } else if (timingState.quality == 1) {
+    // Network fallback: pass the upstream server's leap indicator on
+    leapState.leapIndicator = timingState.netLi;
+    leapState.valid         = (timingState.netLi != 3);
   } else {
     // GPS fix present but subframe not yet decoded (no leapSValid)
     leapState.leapIndicator = 3;

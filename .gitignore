@@ -1,2 +1,4 @@
 /.idea/
 /.claude/
+/notes/
+/ntp_server_esp32/secrets.h

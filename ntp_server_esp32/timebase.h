@@ -8,7 +8,7 @@
 //   holdover   PPS lost after quality 3: keep the last anchor, coast on the learned rate
 //              for HOLDOVER_MAX_S; root dispersion grows by HOLDOVER_DISP_PPM
 //   quality 2  NMEA only: anchor = decode time, once per NMEA epoch (≈100 ms+ late)
-//   quality 1  NTP fallback (ntpTask)
+//   quality 1  network time fallback (ntpTask, net_time.h)
 //   quality 0  nothing usable → stratum 16
 // =============================================================================
 #pragma once
@@ -108,9 +108,22 @@ static PreciseTime getPreciseTimeAtSafe(uint64_t atUs) {
 // esp_timer when gpsTask first saw the current NMEA epoch (gpsTask only).
 // Captured right after draining the UART, before ppsProcess() reads the PPS ring.
 static uint64_t nmeaEpochSeenUs = 0;
+// Consecutive NMEA epochs that advanced by exactly 1 s, about 1 s apart (gpsTask only).
+// Stale UART data (an old sentence followed by fresh ones) breaks the run.
+static uint8_t  nmeaContRun     = 0;
+static uint8_t  epochMismatchRun = 0;
+
+// All GNSS alarm bits; only relevant while GPS time is served (quality ≥ 2)
+static uint8_t gnssAlarmBits(const TimingState& s) {
+  return (s.jammingState == 3 ? ALARM_JAM : 0) | gnssAlarmGps | gnssAlarmNet;
+}
 
 static SyncState syncStateOf(const TimingState& s) {
-  if (s.jammingState == 3) return SYNC_JAMMED;
+  if (s.quality >= 2) {
+    const uint8_t a = gnssAlarmBits(s);
+    if (a & ALARM_JAM)                   return SYNC_JAMMED;
+    if (a && GNSS_ALARM_UNSYNC)          return SYNC_SUSPECT;
+  }
   switch (s.quality) {
     case 3:  return s.holdover ? SYNC_HOLDOVER : SYNC_PPS;
     case 2:  return SYNC_GPS;
@@ -157,6 +170,37 @@ static void syncWithGps() {
                           && nmeaEpochSeenUs - pps.lastAcceptedUs < 1000000ULL;
   if (gpsValid && pps.locked) {
     if (gpsEpoch != lastSyncGpsEpoch && nmeaAfterEdge) {
+      // Plausibility before anchoring:
+      //  - first anchor (not yet quality 3): NMEA_CONT_REQUIRED continuous epochs
+      //  - running on PPS: the epoch must match the second the current time base predicts
+      //    for this edge; a step is accepted after EPOCH_MISMATCH_ACCEPT consistent epochs,
+      //    immediately for ±1 s within 3 s of midnight UTC (leap second)
+      bool use = true;
+      if (timingState.quality != 3) {
+        if (nmeaContRun < NMEA_CONT_REQUIRED) use = false;
+      } else {
+        const PreciseTime p    = timeAt(timingState, pps.lastAcceptedUs);
+        const int64_t     pred = (int64_t)p.seconds + (p.microseconds >= 500000 ? 1 : 0);
+        const int64_t     diff = (int64_t)gpsEpoch - pred;
+        if (diff != 0) {
+          const uint32_t tod      = (uint32_t)(pred % 86400);
+          const bool     nearLeap = (diff == 1 || diff == -1) && (tod <= 3 || tod >= 86397);
+          if (!nearLeap && (++epochMismatchRun < EPOCH_MISMATCH_ACCEPT || nmeaContRun < EPOCH_MISMATCH_ACCEPT)) {
+            use = false;
+            if (DEBUG_MODE) Serial.printf("[SYNC] NMEA epoch %+lld s off the PPS time — held (%u)\n",
+                                          (long long)diff, epochMismatchRun);
+          } else if (DEBUG_MODE) {
+            Serial.printf("[SYNC] Time step %+lld s accepted\n", (long long)diff);
+          }
+        }
+        if (use) epochMismatchRun = 0;
+      }
+      if (!use) {
+        nmeaEpochRejectTotal++;
+        lastSyncGpsEpoch = gpsEpoch;   // decide once per epoch
+        if (timingState.holdover && DEBUG_MODE) Serial.println("[SYNC] Holdover continues (epoch held)");
+        return;                        // keep the current anchor / state
+      }
       lastSyncGpsEpoch        = gpsEpoch;
       timingState.unixSec     = gpsEpoch;
       timingState.microsAtPps = pps.lastAcceptedUs;

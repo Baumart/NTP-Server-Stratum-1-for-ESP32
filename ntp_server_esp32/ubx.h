@@ -94,11 +94,13 @@ static void parseUbxNavClock(GpsSnapshot& s) {
   s.clkValid = true;
 }
 
-// NAV-STATUS (0x01/0x03, 16 B): byte 4 gpsFix, byte 5 flags (bit 0 = gpsFixOk)
+// NAV-STATUS (0x01/0x03, 16 B): byte 4 gpsFix, byte 5 flags (bit 0 = gpsFixOk),
+// byte 7 flags2 (bits 3-4 = spoofDetState)
 static void parseUbxNavStatus(GpsSnapshot& s) {
-  if (ubxLen < 6) return;
-  s.gpsFix   = ubxBuf[4];
-  s.gpsFixOk = (ubxBuf[5] & 0x01) != 0;
+  if (ubxLen < 8) return;
+  s.gpsFix        = ubxBuf[4];
+  s.gpsFixOk      = (ubxBuf[5] & 0x01) != 0;
+  s.spoofDetState = (ubxBuf[7] >> 3) & 0x03;
 }
 
 // MON-RF (0x0A/0x38): header 4 B, block 0 at offset 4:
@@ -147,7 +149,8 @@ static void handleUbxFrame() {
     Serial.printf("[GPS] CLOCK   tAcc=%uns clkB=%dns clkD=%dns/s\n",
                   (unsigned)gpsSnap.tAcc, (int)gpsSnap.clkB, (int)gpsSnap.clkD);
   else if (ubxClass == 0x01 && ubxId == 0x03)
-    Serial.printf("[GPS] STATUS  gpsFix=%u gpsFixOk=%d\n", gpsSnap.gpsFix, (int)gpsSnap.gpsFixOk);
+    Serial.printf("[GPS] STATUS  gpsFix=%u gpsFixOk=%d spoofDet=%u\n",
+                  gpsSnap.gpsFix, (int)gpsSnap.gpsFixOk, gpsSnap.spoofDetState);
   else if (ubxClass == 0x01 && ubxId == 0x26)
     Serial.printf("[GPS] TIMELS  currLs=%d lsChange=%d timeToLsEvent=%lds WN=%u DN=%u validFlags=0x%02x\n",
                   gpsSnap.currLs, gpsSnap.lsChange, (long)gpsSnap.timeToLsEvent,

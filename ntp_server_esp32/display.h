@@ -5,6 +5,7 @@
 #include "globals.h"
 #include "timebase.h"
 #include "status.h"
+#include <esp_task_wdt.h>
 
 static void oledLine(int line, const char* text) {
   display.setCursor(0, line * OLED_LINE_H);
@@ -13,8 +14,10 @@ static void oledLine(int line, const char* text) {
 
 void displayTask(void* param) {
   if (DEBUG_MODE) Serial.println("[displayTask] Started");
+  esp_task_wdt_add(NULL);
 
   for (;;) {
+    esp_task_wdt_reset();
     const PreciseTime  pt = getPreciseTimeSafe();
     const ServerStatus st = computeServerStatus();
 
@@ -43,6 +46,9 @@ void displayTask(void* param) {
       case SYNC_GPS:      snprintf(srcStr, sizeof(srcStr), "GPS");     break;
       case SYNC_NTP:      snprintf(srcStr, sizeof(srcStr), "NTP");     break;
       case SYNC_JAMMED:   snprintf(srcStr, sizeof(srcStr), "JAMMED");  break;
+      case SYNC_SUSPECT:  snprintf(srcStr, sizeof(srcStr), "SUSPECT %s%s%s",
+                                   (st.alarm & ALARM_SPOOF) ? "S" : "", (st.alarm & ALARM_POS) ? "P" : "",
+                                   (st.alarm & ALARM_TIME) ? "T" : ""); break;
       default:            snprintf(srcStr, sizeof(srcStr), "NONE");    break;
     }
 
